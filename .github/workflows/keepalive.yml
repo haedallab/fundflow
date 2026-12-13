@@ -1,14 +1,58 @@
-# 무료 Render 서버는 15분간 요청이 없으면 잠들어 첫 접속이 30~60초 걸리므로 10분마다 깨워 둠
+# 1) 무료 Render 서버는 15분간 요청이 없으면 잠들어 첫 접속이 30~60초 걸리므로 10분마다 깨워 둠
+# 2) 하루 1회: callwatch Supabase DB를 읽어 무료 플랜 자동 일시정지(7일 무활동)를 막고,
+#    저장소 커밋이 45일 넘게 없으면 작은 커밋을 남겨 GitHub의 예약 워크플로 60일 자동 비활성화를 막음
+# 필요 Secret (Settings > Secrets and variables > Actions): CALLWATCH_SUPABASE_KEY
+#   = callwatch 프로젝트의 publishable(anon) 키 (Supabase 대시보드 > Project Settings > API Keys)
 name: keepalive
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "*/10 * * * *"   # fundflow-api 깨우기
+    - cron: "7 0 * * *"      # 매일 09:07 KST
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   ping:
+    if: github.event.schedule != '7 0 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
       - run: curl -s -m 90 -o /dev/null -w "health %{http_code} %{time_total}s\n" https://fundflow-api-scjl.onrender.com/health || true
+
+  daily:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '7 0 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: callwatch Supabase DB 읽기 (자동 일시정지 방지)
+        env:
+          KEY: ${{ secrets.CALLWATCH_SUPABASE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::CALLWATCH_SUPABASE_KEY 시크릿이 없어 callwatch를 깨우지 못했습니다"
+            exit 1
+          fi
+          code=$(curl -s -m 60 -o /tmp/body -w "%{http_code}" \
+            -H "apikey: $KEY" -H "Authorization: Bearer $KEY" \
+            "https://uluxycoeflufapohrfrw.supabase.co/rest/v1/reports?select=*&limit=1")
+          echo "callwatch REST $code"
+          case "$code" in 2*) ;; *) head -c 300 /tmp/body; echo; echo "::error::callwatch 응답 $code"; exit 1 ;; esac
+
+      - uses: actions/checkout@v5
+      - name: 예약 워크플로 60일 비활성화 방지
+        run: |
+          age=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          echo "마지막 커밋: ${age}일 전"
+          if [ "$age" -ge 45 ]; then
+            date -u +%FT%TZ > .github/keepalive-stamp
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .github/keepalive-stamp
+            git commit -m "chore: keepalive (예약 워크플로 60일 비활성화 방지)"
+            git push
+          fi
